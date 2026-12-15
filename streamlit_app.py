@@ -94,6 +94,8 @@ if not required_cols.issubset(raw_df.columns):
 df = raw_df.copy()
 df["Year"] = pd.to_numeric(df["Year"], errors="coerce")
 df["Volume_Metric_Tons"] = pd.to_numeric(df["Volume_Metric_Tons"], errors="coerce")
+df["Region"] = df["Region"].astype(str).str.strip()
+df["Livestock_Type"] = df["Livestock_Type"].astype(str).str.strip()
 df = df.dropna(subset=["Year", "Region", "Livestock_Type", "Volume_Metric_Tons"]).copy()
 df["Year"] = df["Year"].astype(int)
 
@@ -122,8 +124,10 @@ filtered_df = filtered_df.sort_values(["Region", "Livestock_Type", "Year"]).rese
 filtered_df["Prev_Year_Volume"] = filtered_df.groupby(["Region", "Livestock_Type"])[
     "Volume_Metric_Tons"
 ].shift(1)
-filtered_df["Prev_Year_Volume"] = filtered_df["Prev_Year_Volume"].fillna(
-    filtered_df.groupby("Livestock_Type")["Volume_Metric_Tons"].transform("median")
+filtered_df["Prev_Year_Volume"] = (
+    filtered_df["Prev_Year_Volume"]
+    .fillna(filtered_df.groupby("Livestock_Type")["Volume_Metric_Tons"].transform("median"))
+    .fillna(filtered_df["Volume_Metric_Tons"])
 )
 filtered_df["Years_Since_Start"] = filtered_df["Year"] - filtered_df["Year"].min()
 
@@ -144,9 +148,7 @@ with tab1:
     total_vol = filtered_df["Volume_Metric_Tons"].sum()
     avg_vol = filtered_df["Volume_Metric_Tons"].mean()
     med_vol = filtered_df["Volume_Metric_Tons"].median()
-    top_type = (
-        filtered_df.groupby("Livestock_Type")["Volume_Metric_Tons"].sum().idxmax()
-    )
+    top_type = filtered_df.groupby("Livestock_Type")["Volume_Metric_Tons"].sum().idxmax()
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Total Volume", f"{total_vol:,.2f} MT")
@@ -155,8 +157,8 @@ with tab1:
     k4.metric("Top Livestock Category", top_type)
 
     st.divider()
-
     c1, c2 = st.columns(2)
+
     with c1:
         st.subheader("Production Trend by Year")
         yearly_df = filtered_df.groupby(["Year", "Livestock_Type"], as_index=False)[
@@ -171,7 +173,7 @@ with tab1:
             labels={"Volume_Metric_Tons": "Volume (MT)", "Livestock_Type": "Livestock"},
         )
         fig_trend.update_xaxes(type="category")
-        st.plotly_chart(fig_trend)
+        st.plotly_chart(fig_trend, use_container_width=True)
 
     with c2:
         st.subheader("Volume by Region & Livestock")
@@ -186,7 +188,7 @@ with tab1:
             barmode="group",
             labels={"Volume_Metric_Tons": "Volume (MT)", "Livestock_Type": "Livestock"},
         )
-        st.plotly_chart(fig_reg)
+        st.plotly_chart(fig_reg, use_container_width=True)
 
     st.subheader("Summary Statistics by Livestock Type")
     summary_stats = (
@@ -204,10 +206,10 @@ with tab1:
         )
         .round(2)
     )
-    st.dataframe(summary_stats)
+    st.dataframe(summary_stats, use_container_width=True)
 
     st.subheader("Filtered Dataset")
-    st.dataframe(filtered_df)
+    st.dataframe(filtered_df, use_container_width=True)
     st.download_button(
         label="Download Filtered CSV",
         data=filtered_df.to_csv(index=False).encode("utf-8"),
@@ -217,9 +219,8 @@ with tab1:
 
 
 # Helper: build regression models
-@st.cache_resource
-def fit_regression_suite(data_json: str):
-    d = pd.read_json(data_json)
+@st.cache_data
+def fit_regression_suite(d: pd.DataFrame):
     feature_cols = ["Year", "Years_Since_Start", "Prev_Year_Volume", "Region", "Livestock_Type"]
     X = d[feature_cols]
     y = d["Volume_Metric_Tons"]
@@ -267,7 +268,7 @@ def fit_regression_suite(data_json: str):
         fitted_pipes[name] = pipe
         test_predictions[name] = preds
 
-    metrics_df = pd.DataFrame(metrics_rows).sort_values("RMSE (MT)")
+    metrics_df = pd.DataFrame(metrics_rows).sort_values("RMSE (MT)").reset_index(drop=True)
     return metrics_df, fitted_pipes, X_test, y_test, test_predictions
 
 
@@ -276,10 +277,10 @@ if len(filtered_df) < 6:
     st.stop()
 
 reg_metrics_df, reg_pipes, X_test_reg, y_test_reg, test_preds_reg = fit_regression_suite(
-    filtered_df.to_json()
+    filtered_df
 )
-best_reg_name = reg_metrics_df.iloc[0]["Model"]
-best_reg_pipe = reg_pipes[best_reg_name]
+ordered_model_names = reg_metrics_df["Model"].tolist()
+best_reg_name = ordered_model_names[0]
 
 # ==============================================================================
 # TAB 2: PREDICTIVE ANALYTICS
@@ -289,8 +290,8 @@ with tab2:
     f_col1, f_col2, f_col3 = st.columns(3)
     forecast_model_name = f_col1.selectbox(
         "Forecasting Model",
-        options=list(reg_pipes.keys()),
-        index=list(reg_pipes.keys()).index(best_reg_name),
+        options=ordered_model_names,
+        index=0,
     )
     horizon_years = f_col2.slider("Forecast Horizon (Years)", min_value=1, max_value=5, value=3)
     target_region = f_col3.selectbox("Target Region", options=selected_regions)
@@ -302,10 +303,13 @@ with tab2:
     future_rows = []
     for l_type in selected_livestock:
         sub = filtered_df[
-            (filtered_df["Region"] == target_region) & (filtered_df["Livestock_Type"] == l_type)
+            (filtered_df["Region"] == target_region)
+            & (filtered_df["Livestock_Type"] == l_type)
         ].sort_values("Year")
+
         if sub.empty:
             sub = filtered_df[filtered_df["Livestock_Type"] == l_type].sort_values("Year")
+
         last_vol = float(sub["Volume_Metric_Tons"].iloc[-1])
 
         for step in range(1, horizon_years + 1):
@@ -334,9 +338,11 @@ with tab2:
 
     forecast_df = pd.DataFrame(future_rows)
 
-    hist_plot = filtered_df[filtered_df["Region"] == target_region].groupby(
-        ["Year", "Livestock_Type"], as_index=False
-    )["Volume_Metric_Tons"].sum()
+    hist_plot = (
+        filtered_df[filtered_df["Region"] == target_region]
+        .groupby(["Year", "Livestock_Type"], as_index=False)["Volume_Metric_Tons"]
+        .sum()
+    )
     hist_plot["Series"] = "Historical"
     hist_plot = hist_plot.rename(columns={"Volume_Metric_Tons": "Volume_MT"})
 
@@ -344,6 +350,7 @@ with tab2:
     fut_plot["Series"] = f"Forecast ({forecast_model_name})"
 
     combined_plot = pd.concat([hist_plot, fut_plot], ignore_index=True)
+
     fig_fc = px.line(
         combined_plot,
         x="Year",
@@ -355,14 +362,15 @@ with tab2:
         labels={"Volume_MT": "Volume (Metric Tons)"},
     )
     fig_fc.update_xaxes(type="category")
-    st.plotly_chart(fig_fc)
-
-    st.dataframe(forecast_df)
+    st.plotly_chart(fig_fc, use_container_width=True)
+    st.dataframe(forecast_df, use_container_width=True)
 
     st.divider()
     st.subheader("Interactive Scenario Simulator (Single Prediction)")
     s1, s2, s3, s4 = st.columns(4)
-    sim_year = s1.number_input("Target Year", min_value=max_year, max_value=max_year + 15, value=max_year + 1)
+    sim_year = s1.number_input(
+        "Target Year", min_value=max_year, max_value=max_year + 15, value=max_year + 1
+    )
     sim_region = s2.selectbox("Simulator Region", options=all_regions, key="sim_reg")
     sim_livestock = s3.selectbox("Simulator Livestock", options=all_livestock, key="sim_liv")
     sim_prev_vol = s4.number_input(
@@ -388,7 +396,6 @@ with tab2:
         f"**Predicted Volume ({forecast_model_name}):** {sim_pred:,.2f} MT for **{sim_livestock}** in **{sim_region}** ({int(sim_year)})."
     )
 
-
 # ==============================================================================
 # TAB 3: COMPARISON MATRIX
 # ==============================================================================
@@ -397,7 +404,7 @@ with tab3:
     st.markdown(
         "Lower **MAE** and **RMSE** indicate closer predictions; higher **R²** indicates greater explained variance."
     )
-    st.dataframe(reg_metrics_df)
+    st.dataframe(reg_metrics_df, use_container_width=True)
 
     fig_comp = px.bar(
         reg_metrics_df.melt(
@@ -412,7 +419,7 @@ with tab3:
         barmode="group",
         title="Error Comparison Across Regression Models",
     )
-    st.plotly_chart(fig_comp)
+    st.plotly_chart(fig_comp, use_container_width=True)
 
     st.subheader("Actual vs. Predicted Values (Test Split)")
     avp_df = pd.DataFrame(
@@ -439,8 +446,7 @@ with tab3:
             line=dict(dash="dash"),
         )
     )
-    st.plotly_chart(fig_avp)
-
+    st.plotly_chart(fig_avp, use_container_width=True)
 
 # ==============================================================================
 # TAB 4: ROC CURVE & CONFUSION MATRIX
@@ -455,6 +461,10 @@ with tab4:
     default_cutoff = float(filtered_df["Volume_Metric_Tons"].median())
     min_vol = float(filtered_df["Volume_Metric_Tons"].min())
     max_vol = float(filtered_df["Volume_Metric_Tons"].max())
+
+    if min_vol >= max_vol:
+        st.warning("Not enough variance in Volume_Metric_Tons to split into two classes.")
+        st.stop()
 
     c_ctrl1, c_ctrl2 = st.columns(2)
     volume_threshold = c_ctrl1.slider(
@@ -475,9 +485,10 @@ with tab4:
     clf_df = filtered_df.copy()
     clf_df["High_Volume_Target"] = (clf_df["Volume_Metric_Tons"] >= volume_threshold).astype(int)
 
-    if clf_df["High_Volume_Target"].nunique() < 2:
+    class_counts = clf_df["High_Volume_Target"].value_counts()
+    if len(class_counts) < 2 or class_counts.min() < 4:
         st.warning(
-            "Adjust the High-Volume Target Cutoff so both positive (1) and negative (0) classes are present."
+            "Adjust the High-Volume Target Cutoff (or widen filters) so both positive (1) and negative (0) classes have at least 4 samples."
         )
         st.stop()
 
@@ -513,6 +524,7 @@ with tab4:
 
         auc_val = roc_auc_score(y_te, probs)
         fpr, tpr, _ = roc_curve(y_te, probs)
+
         roc_traces.append((name, fpr, tpr, auc_val))
         proba_map[name] = (probs, preds)
 
@@ -527,9 +539,9 @@ with tab4:
             }
         )
 
-    clf_matrix_df = pd.DataFrame(clf_summary_rows).sort_values("ROC AUC", ascending=False)
+    clf_matrix_df = pd.DataFrame(clf_summary_rows).sort_values("ROC AUC", ascending=False).reset_index(drop=True)
     st.subheader("Classifier Comparison Matrix")
-    st.dataframe(clf_matrix_df)
+    st.dataframe(clf_matrix_df, use_container_width=True)
 
     r_col1, r_col2 = st.columns(2)
 
@@ -560,18 +572,18 @@ with tab4:
             xaxis=dict(range=[0, 1], constrain="domain"),
             yaxis=dict(range=[0, 1], scaleanchor="x", scaleratio=1),
         )
-        st.plotly_chart(fig_roc)
+        st.plotly_chart(fig_roc, use_container_width=True)
 
     with r_col2:
         st.subheader("Confusion Matrix")
+        ordered_clf_names = clf_matrix_df["Classifier"].tolist()
         selected_clf = st.selectbox(
             "Select Classifier for Matrix",
-            options=list(classifiers.keys()),
-            index=list(classifiers.keys()).index(clf_matrix_df.iloc[0]["Classifier"]),
+            options=ordered_clf_names,
+            index=0,
         )
         _, sel_preds = proba_map[selected_clf]
         cm = confusion_matrix(y_te, sel_preds, labels=[0, 1])
-
         fig_cm = px.imshow(
             cm,
             text_auto=True,
@@ -580,4 +592,4 @@ with tab4:
             y=["Standard (0)", "High Volume (1)"],
             aspect="auto",
         )
-        st.plotly_chart(fig_cm)
+        st.plotly_chart(fig_cm, use_container_width=True)
